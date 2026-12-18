@@ -64,7 +64,7 @@ mod log {
 #[cfg(any(feature = "log", feature = "defmt"))]
 use crate::log::error;
 
-use embassy_net::{IpAddress, IpEndpoint, udp::UdpSocket};
+use embassy_net::udp::UdpSocket;
 use sntpc::{Error, NtpUdpSocket, Result};
 
 use core::net::{IpAddr, SocketAddr};
@@ -134,7 +134,7 @@ impl<'a> From<UdpSocket<'a>> for UdpSocketWrapper<'a> {
     }
 }
 
-/// Converts a standard [`SocketAddr`] to an Embassy [`IpEndpoint`].
+/// Converts a standard [`SocketAddr`] to an [`embassy_net::wire::SocketAddr`].
 ///
 /// This helper function handles the conversion between standard library network
 /// types and Embassy's network types. IPv6 addresses are only supported when
@@ -143,13 +143,13 @@ impl<'a> From<UdpSocket<'a>> for UdpSocketWrapper<'a> {
 /// # Panics
 ///
 /// Panics if an IPv6 address is provided without the `ipv6` feature enabled.
-fn to_endpoint(addr: SocketAddr) -> IpEndpoint {
-    // Currently smoltcp/embassy-net still has its own address enum
-    IpEndpoint::new(
+fn to_endpoint(addr: SocketAddr) -> embassy_net::wire::SocketAddr {
+    // xarxa/embassy-net has its own address enum, From is only implemented if both ipv4 & ipv6 are enabled
+    embassy_net::wire::SocketAddr::new(
         match addr.ip() {
-            IpAddr::V4(addr) => IpAddress::Ipv4(addr),
+            IpAddr::V4(addr) => embassy_net::wire::IpAddr::V4(addr),
             #[cfg(feature = "ipv6")]
-            IpAddr::V6(addr) => IpAddress::Ipv6(addr),
+            IpAddr::V6(addr) => embassy_net::wire::IpAddr::V6(addr),
             #[cfg(not(feature = "ipv6"))]
             _ => unreachable!(),
         },
@@ -157,26 +157,11 @@ fn to_endpoint(addr: SocketAddr) -> IpEndpoint {
     )
 }
 
-/// Converts an Embassy [`IpEndpoint`] to a standard [`SocketAddr`].
-///
-/// This helper function handles the conversion from Embassy's network types
-/// back to standard library network types.
-fn from_endpoint(ep: IpEndpoint) -> SocketAddr {
-    SocketAddr::new(
-        match ep.addr {
-            IpAddress::Ipv4(val) => IpAddr::V4(val),
-            #[cfg(feature = "ipv6")]
-            IpAddress::Ipv6(val) => IpAddr::V6(val),
-        },
-        ep.port,
-    )
-}
-
 impl NtpUdpSocket for UdpSocketWrapper<'_> {
     async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> Result<usize> {
         let endpoint = to_endpoint(addr);
 
-        match self.socket.send_to(buf, endpoint).await {
+        match self.socket.send_slice(buf, endpoint).await {
             Ok(()) => Ok(buf.len()),
             #[allow(unused_variables)]
             Err(e) => {
@@ -188,8 +173,14 @@ impl NtpUdpSocket for UdpSocketWrapper<'_> {
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
-        match self.socket.recv_from(buf).await {
-            Ok((len, ep)) => Ok((len, from_endpoint(ep.endpoint))),
+        match self.socket.recv().await {
+            Ok((recv_buf, ep)) => {
+                if buf.len() < recv_buf.len() {
+                    return Err(Error::Network); // or another error?
+                }
+                buf[..recv_buf.len()].copy_from_slice(&recv_buf);
+                Ok((recv_buf.len(), ep.remote_addr.into()))
+            },
             #[allow(unused_variables)]
             Err(e) => {
                 #[cfg(any(feature = "log", feature = "defmt"))]
